@@ -32,6 +32,7 @@ const GROSS_CAP_FRAC = 0.15; // total |notional| across symbols, fraction of equ
 const REBALANCE_BAND_FRAC = 0.0018; // trade only if |delta| exceeds this share of equity
 const DEADBAND = 0.15; // |conviction| below this means flat
 const DRAWDOWN_FLATTEN = 0.03; // flatten everything after a 3% fall from peak equity
+const MIN_ORDER_USD = 25; // skip dust-sized rebalances: they cost a tagged order slot for no exposure change
 
 function requiredEnv(name) {
   const val = process.env[name]?.trim();
@@ -169,6 +170,9 @@ async function step(state) {
     const delta = plan.target - current;
     const signFlip = Math.sign(plan.target) !== Math.sign(current) && current !== 0;
     if (Math.abs(delta) < equity * REBALANCE_BAND_FRAC && !signFlip) continue;
+    // Dust guard: a non-closing rebalance under MIN_ORDER_USD changes nothing
+    // material, so leave the position alone until the gap is worth trading.
+    if (plan.target !== 0 && Math.abs(delta) < MIN_ORDER_USD) continue;
     try {
       if (delta > 0) {
         await placeOrder(state, plan.symbol, 'buy', { notional: delta.toFixed(2) });

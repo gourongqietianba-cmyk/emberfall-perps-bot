@@ -17,3 +17,5 @@ try {
   console.error(`PREDICTED.json could not be copied from ${BOT_DIR}: ${(err as Error).message}`);
   process.exit(1);
 }
+
+// Emberfall Perps entrypoint: the sandbox run only copies PREDICTED.json into /output so make.fun can verify the bound predicted.gg agent; live trading happens in node/bot.mjs.
