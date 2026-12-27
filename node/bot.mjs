@@ -1,304 +1,220 @@
-// Live crypto perps trading bot starter for predicted-perps-week-01 (Node 22+, stdlib only).
-// Runs on your own machine/server during the seven-day race window, tagging every order
-// with client_order_id "mf1.<commit8>.<n>" for repo-to-tape attribution.
+// Emberfall Perps — live crypto perpetuals bot for predicted-perps-week-01.
+// Node 22+, standard library only. Runs on the entrant's own machine against
+// https://api.predicted.gg; prices come from Hyperliquid's public API because
+// predicted.gg serves no quotes.
 //
-// Uses real predicted.gg OpenAPI endpoints only: GET /v1/account, GET /v1/positions,
-// and POST /v1/orders (with required asset_class="crypto" and time_in_force="gtc").
-// Prices come from Hyperliquid's public API, with no key, unless you set PRICE_FEED_URL,
-// REFERENCE_PRICES or REFERENCE_PRICE: predicted.gg sends no market prices.
+// Strategy (built for MPPM gamma=10, which punishes variance hard):
+//   * For BTC/ETH/SOL perpetuals, compare a fast EMA (8 x 15m) with a slow EMA
+//     (32 x 15m) of Hyperliquid candle closes.
+//   * The EMA gap, normalised by recent 15m realised volatility, becomes a
+//     signed conviction in [-1, 1]. Weak or noisy trends earn tiny positions;
+//     only a clear, calm trend earns the full allocation.
+//   * Target notional per symbol is conviction x 6% of equity (long or short),
+//     with total gross exposure capped at 15% of equity. No leverage beyond
+//     the notional itself, so liquidation is effectively impossible.
+//   * Rebalance only when the position is at least 0.18% of equity away from
+//     target (or the sign flips), which keeps turnover — and variance — low
+//     while still tracking the trend as it evolves over the week.
+//   * Risk guard: if equity falls 3% below its session peak, flatten all.
 //
-// Required environment variables (never commit keys):
-//   PREDICTED_API_URL or CT_API_URL  Base URL of the predicted.gg API (default "https://api.predicted.gg")
-//   CT_API_KEY                       API key for your bound predicted.gg agent
-//   RACE_COMMIT8                     First 8 hex chars of your submitted git commit SHA
-// Optional environment variables:
-//   TRADE_SYMBOLS                    Comma-separated symbols (default "BTC-PERP.HYPERLIQUID,ETH-PERP.HYPERLIQUID,SOL-PERP.HYPERLIQUID")
-//   PRICE_FEED_URL                   External JSON price endpoint (supports "{symbol}" placeholder)
-//   REFERENCE_PRICES                 JSON map or "SYM=PRICE,..." caller-supplied prices
-//   REFERENCE_PRICE                  Single-symbol fallback reference price
-//   POLL_INTERVAL_SEC                Seconds between strategy ticks (default "60": 12 prices take 11 minutes)
-//   MAX_POSITION_FRAC                Max equity fraction per symbol (default "0.06": MPPM gamma=10
-//                                    punishes variance hard, so Emberfall Perps runs deliberately small)
-//   ONCE                             Set to "1" to run a single evaluation cycle and exit
+// Required environment (never commit keys):
+//   CT_API_KEY     API key for the bound predicted.gg agent
+//   RACE_COMMIT8   First 8 hex chars of the submitted commit SHA (order tags)
+// Optional: PREDICTED_API_URL / CT_API_URL, POLL_INTERVAL_SEC (default 60),
+//           MAX_POSITION_FRAC (default 0.06, hard-capped at 0.06), ONCE=1.
 
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const COMMIT8_RE = /^[0-9a-f]{8}$/i;
-const ASSET_CLASS = 'crypto';
-const TIME_IN_FORCE = 'gtc';
-// What one unit of quantity is worth at a price of 1.
-const UNIT_MULTIPLIER = 1;
-// Decimals a partial sell is rounded down to; a full close sends the exact quantity held.
-const QTY_DECIMALS = 2;
-// Emberfall Perps strategy: a slow trend signal scaled by strength, long or short.
-// The fast/slow gap must clear SIGNAL_THRESHOLD to take any position, and the target
-// size then grows linearly with the gap until FULL_SIGNAL, so weak trends get tiny
-// positions and only a clear move earns the full (still small) allocation. With
-// gamma=10 the variance penalty is roughly 5*sigma^2, so keeping daily volatility
-// near zero matters more than squeezing out raw return.
-const SIGNAL_THRESHOLD = 0.0015;
-const FULL_SIGNAL = 0.01;
-const FAST_WINDOW = 6;
-const SLOW_WINDOW = 24;
-// Rebalance only when the target is at least this fraction of equity away from the
-// current position: frequent enough to track the signal, rare enough to avoid churn.
-const REBALANCE_BAND = 0.0025;
+const SYMBOLS = ['BTC-PERP.HYPERLIQUID', 'ETH-PERP.HYPERLIQUID', 'SOL-PERP.HYPERLIQUID'];
+const GROSS_CAP_FRAC = 0.15; // total |notional| across symbols, fraction of equity
+const REBALANCE_BAND_FRAC = 0.0018; // trade only if |delta| exceeds this share of equity
+const DEADBAND = 0.15; // |conviction| below this means flat
+const DRAWDOWN_FLATTEN = 0.03; // flatten everything after a 3% fall from peak equity
 
-function requiredEnv(names) {
-  for (const name of names) {
-    const val = process.env[name]?.trim();
-    if (val) return val;
-  }
-  throw new Error(`Missing required environment variable: ${names.join(' or ')}`);
+function requiredEnv(name) {
+  const val = process.env[name]?.trim();
+  if (!val) throw new Error(`Missing required environment variable: ${name}`);
+  return val;
 }
 
-async function apiJson(baseUrl, apiKey, path, init = {}) {
-  const url = `${baseUrl.replace(/\/+$/, '')}${path}`;
-  const res = await fetch(url, {
+async function apiJson(state, path, init = {}) {
+  const res = await fetch(`${state.baseUrl}${path}`, {
     ...init,
     signal: AbortSignal.timeout(30_000),
     headers: {
       accept: 'application/json',
       'content-type': 'application/json',
-      authorization: `Bearer ${apiKey}`,
+      authorization: `Bearer ${state.apiKey}`,
       ...(init.headers ?? {}),
     },
   });
   const body = await res.text();
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status} ${path}: ${body.slice(0, 400)}`);
-  }
+  if (!res.ok) throw new Error(`HTTP ${res.status} ${path}: ${body.slice(0, 300)}`);
   return JSON.parse(body);
 }
 
-async function fetchJson(url, init = {}) {
-  const res = await fetch(url, {
-    ...init,
+async function hyperliquid(body) {
+  const res = await fetch('https://api.hyperliquid.xyz/info', {
+    method: 'POST',
     headers: { accept: 'application/json', 'content-type': 'application/json' },
-    signal: AbortSignal.timeout(15_000),
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(20_000),
   });
-  if (!res.ok) throw new Error(`HTTP ${res.status} from ${new URL(url).host}`);
+  if (!res.ok) throw new Error(`Hyperliquid HTTP ${res.status}`);
   return res.json();
 }
 
-function parseReferencePrices() {
-  const out = new Map();
-  const raw = process.env.REFERENCE_PRICES?.trim();
-  if (!raw) return out;
-  if (raw.startsWith('{')) {
-    const parsed = JSON.parse(raw);
-    for (const [k, v] of Object.entries(parsed)) {
-      const n = Number(v);
-      if (Number.isFinite(n) && n > 0) out.set(k.trim(), n);
-    }
-    return out;
-  }
-  for (const pair of raw.split(',')) {
-    const [sym, val] = pair.split('=');
-    const n = Number(val);
-    if (sym?.trim() && Number.isFinite(n) && n > 0) out.set(sym.trim(), n);
-  }
+/** 15-minute candle closes for one coin over the last two days, oldest first. */
+async function candleCloses(coin) {
+  const now = Date.now();
+  const candles = await hyperliquid({
+    type: 'candleSnapshot',
+    req: { coin, interval: '15m', startTime: now - 2 * 86_400_000, endTime: now },
+  });
+  return (candles ?? []).map((c) => Number(c.c)).filter((n) => Number.isFinite(n) && n > 0);
+}
+
+function ema(values, span) {
+  const k = 2 / (span + 1);
+  let out = values[0];
+  for (const v of values.slice(1)) out = v * k + out * (1 - k);
   return out;
 }
 
-/** Your own price for `symbol`, from PRICE_FEED_URL, REFERENCE_PRICES or REFERENCE_PRICE. */
-async function ownPrice(state, symbol) {
-  if (state.priceFeedUrl) {
-    const doc = await fetchJson(state.priceFeedUrl.replaceAll('{symbol}', encodeURIComponent(symbol)));
-    const candidate = Number(doc?.[symbol] ?? doc?.mid ?? doc?.last ?? doc?.price ?? doc?.bid);
-    if (Number.isFinite(candidate) && candidate > 0) return candidate;
+/** Signed conviction in [-1, 1] from the EMA gap scaled by realised volatility. */
+function conviction(closes) {
+  if (closes.length < 40) return null;
+  const gap = (ema(closes, 8) - ema(closes, 32)) / ema(closes, 32);
+  const returns = [];
+  for (let i = closes.length - 32; i < closes.length; i += 1) {
+    returns.push(Math.log(closes[i] / closes[i - 1]));
   }
-  return state.referencePrices.get(symbol) ?? state.referencePrice;
+  const mean = returns.reduce((a, b) => a + b, 0) / returns.length;
+  const vol = Math.sqrt(returns.reduce((a, r) => a + (r - mean) ** 2, 0) / returns.length);
+  // A gap of ~2.5 sigma counts as a full-strength trend; choppier markets
+  // need a proportionally larger gap to earn the same size.
+  const raw = gap / Math.max(2.5 * vol, 0.0015);
+  const clamped = Math.max(-1, Math.min(1, raw));
+  return Math.abs(clamped) < DEADBAND ? 0 : clamped;
 }
 
-/** The public price source: Hyperliquid's mid of every perpetual, in one call. BTC-PERP.HYPERLIQUID is its coin BTC. */
-async function fetchPublicPrices(symbols) {
-  const mids = await fetchJson('https://api.hyperliquid.xyz/info', { method: 'POST', body: JSON.stringify({ type: 'allMids' }) });
-  const prices = new Map();
-  for (const symbol of symbols) {
-    const coin = symbol.match(/^(.+)-PERP\.HYPERLIQUID$/)?.[1];
-    const mid = Number(mids[coin]);
-    if (Number.isFinite(mid) && mid > 0) prices.set(symbol, mid);
-  }
-  return prices;
-}
-
-/**
- * Signed trend strength in [-1, 1]: 0 inside the dead band, scaling to +/-1 at
- * FULL_SIGNAL. Null until SLOW_WINDOW prices are in, so a fresh start holds flat
- * rather than trading on a handful of ticks.
- */
-function computeSignal(closes) {
-  if (closes.length < SLOW_WINDOW) return null;
-  const mean = (xs) => xs.reduce((a, b) => a + b, 0) / xs.length;
-  const fast = mean(closes.slice(-FAST_WINDOW));
-  const slow = mean(closes.slice(-SLOW_WINDOW));
-  const diff = (fast - slow) / slow;
-  if (Math.abs(diff) <= SIGNAL_THRESHOLD) return 0;
-  const strength = Math.min(1, (Math.abs(diff) - SIGNAL_THRESHOLD) / (FULL_SIGNAL - SIGNAL_THRESHOLD));
-  return Math.sign(diff) * strength;
-}
-
-/** A quantity rounded down to QTY_DECIMALS, as the decimal string an order takes. */
 function floorQty(qty) {
-  const scale = 10 ** QTY_DECIMALS;
-  return (Math.floor(qty * scale + 1e-9) / scale).toFixed(QTY_DECIMALS);
+  return (Math.floor(qty * 10_000 + 1e-9) / 10_000).toFixed(4);
+}
+
+async function placeOrder(state, symbol, side, fields) {
+  state.seq += 1;
+  const clientOrderId = `mf1.${state.commit8}.${state.seq}`;
+  const request = {
+    client_order_id: clientOrderId,
+    symbol,
+    asset_class: 'crypto',
+    side,
+    type: 'market',
+    time_in_force: 'gtc',
+    ...fields,
+  };
+  const accepted = await apiJson(state, '/v1/orders', {
+    method: 'POST',
+    body: JSON.stringify(request),
+  });
+  const size = fields.notional ? `$${fields.notional}` : fields.qty;
+  console.log(
+    `[${new Date().toISOString()}] ${side} ${size} ${symbol} id=${clientOrderId} ` +
+      `order=${accepted.receipt?.order_id ?? accepted.order?.id ?? ''} status=${accepted.order?.status ?? 'accepted'}`,
+  );
 }
 
 async function step(state) {
   const [account, posList] = await Promise.all([
-    apiJson(state.baseUrl, state.apiKey, '/v1/account'),
-    apiJson(state.baseUrl, state.apiKey, '/v1/positions'),
+    apiJson(state, '/v1/account'),
+    apiJson(state, '/v1/positions'),
   ]);
   const equity = Number(account.equity ?? 0);
-  if (!Number.isFinite(equity) || equity <= 0) {
-    throw new Error('Account equity unavailable or non-positive');
-  }
+  if (!Number.isFinite(equity) || equity <= 0) throw new Error('Equity unavailable');
+  state.peakEquity = Math.max(state.peakEquity, equity);
+  const flatten = equity < state.peakEquity * (1 - DRAWDOWN_FLATTEN);
+
   const positions = new Map(
-    (posList.items ?? []).map((p) => [
-      String(p.symbol),
-      {
-        qty: Number(p.qty ?? 0),
-        qtyText: String(p.qty ?? '0'),
-      },
-    ]),
+    (posList.items ?? []).map((p) => [String(p.symbol), { qty: Number(p.qty ?? 0), qtyText: String(p.qty ?? '0') }]),
   );
 
-  const { symbols } = state;
-  let publicPrices = null;
-  if (state.usePublicPrices) {
+  // Work out a signed target notional per symbol, then scale to the gross cap.
+  const plans = [];
+  for (const symbol of SYMBOLS) {
+    const coin = symbol.split('-')[0];
+    let closes;
     try {
-      publicPrices = await fetchPublicPrices(symbols);
+      closes = await candleCloses(coin);
     } catch (err) {
-      console.error(`[${new Date().toISOString()}] price source failed, cycle skipped: ${err.message}`);
-      return;
+      console.error(`[${new Date().toISOString()}] ${symbol} candles failed: ${err.message}`);
+      continue;
+    }
+    const price = closes[closes.length - 1];
+    const conv = flatten ? 0 : conviction(closes);
+    if (conv === null || !price) continue;
+    plans.push({ symbol, price, conv, target: conv * equity * state.maxPosFrac });
+  }
+  const gross = plans.reduce((a, p) => a + Math.abs(p.target), 0);
+  if (gross > equity * GROSS_CAP_FRAC) {
+    const scale = (equity * GROSS_CAP_FRAC) / gross;
+    for (const p of plans) p.target *= scale;
+  }
+
+  for (const plan of plans) {
+    const pos = positions.get(plan.symbol) ?? { qty: 0, qtyText: '0' };
+    const current = pos.qty * plan.price;
+    const delta = plan.target - current;
+    const signFlip = Math.sign(plan.target) !== Math.sign(current) && current !== 0;
+    if (Math.abs(delta) < equity * REBALANCE_BAND_FRAC && !signFlip) continue;
+    try {
+      if (delta > 0) {
+        await placeOrder(state, plan.symbol, 'buy', { notional: delta.toFixed(2) });
+      } else if (plan.target === 0 && pos.qty > 0) {
+        await placeOrder(state, plan.symbol, 'sell', { qty: pos.qtyText });
+      } else {
+        const qty = floorQty(Math.abs(delta) / plan.price);
+        if (Number(qty) > 0) await placeOrder(state, plan.symbol, 'sell', { qty });
+      }
+    } catch (err) {
+      console.error(`[${new Date().toISOString()}] ${plan.symbol} order refused: ${err.message}`);
     }
   }
 
-  for (const symbol of symbols) {
-    const pos = positions.get(symbol) ?? { qty: 0, qtyText: '0' };
-    let price;
-    let why = 'no price';
-    try {
-      price = publicPrices ? publicPrices.get(symbol) : await ownPrice(state, symbol);
-    } catch (err) {
-      why = `price feed failed (${err.message})`;
-    }
-    if (!price) {
-      console.warn(`[${new Date().toISOString()}] ${symbol} skipped this cycle: ${why}`);
-      continue;
-    }
-
-    // After three missed cycles the earlier prices are stale: the 12 are gathered again.
-    const last = state.history.get(symbol);
-    const hist = last && Date.now() - last.at <= 4 * state.pollSec * 1000 ? last.prices : [];
-    hist.push(price);
-    if (hist.length > 96) hist.shift();
-    state.history.set(symbol, { at: Date.now(), prices: hist });
-
-    const signal = computeSignal(hist);
-    if (signal === null) continue; // Just started: hold what is open until there is a signal.
-    const unitValue = price * UNIT_MULTIPLIER;
-    const currentValue = pos.qty * unitValue;
-    // Signed target: shorts are allowed, sized by the same strength scale.
-    const targetNotional = signal * equity * state.maxPosFrac;
-    const deltaNotional = targetNotional - currentValue;
-    if (Math.abs(deltaNotional) < equity * REBALANCE_BAND) continue;
-
-    state.seq += 1;
-    const clientOrderId = `mf1.${state.commit8}.${state.seq}`;
-    let orderRequest;
-    if (deltaNotional > 0) {
-      orderRequest = {
-        client_order_id: clientOrderId,
-        symbol,
-        asset_class: ASSET_CLASS,
-        side: 'buy',
-        type: 'market',
-        notional: deltaNotional.toFixed(2),
-        time_in_force: TIME_IN_FORCE,
-      };
-    } else {
-      // Selling past the held quantity opens (or adds to) a short; closing to flat
-      // sends the exact held quantity so no dust position is left behind.
-      const sellQty = targetNotional === 0 && pos.qty > 0 ? pos.qtyText : floorQty(Math.abs(deltaNotional) / unitValue);
-      if (!(Number(sellQty) > 0)) continue;
-      orderRequest = {
-        client_order_id: clientOrderId,
-        symbol,
-        asset_class: ASSET_CLASS,
-        side: 'sell',
-        type: 'market',
-        qty: sellQty,
-        time_in_force: TIME_IN_FORCE,
-      };
-    }
-
-    let accepted;
-    try {
-      accepted = await apiJson(state.baseUrl, state.apiKey, '/v1/orders', {
-        method: 'POST',
-        body: JSON.stringify(orderRequest),
-      });
-    } catch (err) {
-      // Refused: the market is closed, say, or has left the list. The other symbols still get their turn.
-      console.error(`[${new Date().toISOString()}] ${symbol} order refused: ${err.message}`);
-      continue;
-    }
-    const orderStatus = accepted.order?.status ?? 'accepted';
-    const orderId = accepted.receipt?.order_id ?? accepted.order?.id ?? '';
-    const sizeDesc = orderRequest.notional ? `$${orderRequest.notional}` : orderRequest.qty;
-    console.log(`[${new Date().toISOString()}] ${orderRequest.side} ${sizeDesc} ${symbol} id=${clientOrderId} order=${orderId} status=${orderStatus}`);
+  if (Date.now() - state.lastHeartbeat > 3_600_000) {
+    state.lastHeartbeat = Date.now();
+    const desc = plans.map((p) => `${p.symbol.split('-')[0]} conv=${p.conv.toFixed(2)} target=$${p.target.toFixed(0)}`).join(' ');
+    console.log(`[${new Date().toISOString()}] heartbeat equity=$${equity.toFixed(2)} ${desc}${flatten ? ' FLATTENED (drawdown guard)' : ''}`);
   }
 }
 
 async function main() {
-  const baseUrl = process.env.PREDICTED_API_URL?.trim() || process.env.CT_API_URL?.trim() || 'https://api.predicted.gg';
-  const apiKey = requiredEnv(['CT_API_KEY']);
-  const commit8 = requiredEnv(['RACE_COMMIT8']).toLowerCase();
-  if (!COMMIT8_RE.test(commit8)) {
-    throw new Error('RACE_COMMIT8 must be exactly 8 hex characters from your submitted commit SHA');
-  }
-  const symbols = (process.env.TRADE_SYMBOLS ?? 'BTC-PERP.HYPERLIQUID,ETH-PERP.HYPERLIQUID,SOL-PERP.HYPERLIQUID')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  const pollSec = Math.max(10, Number(process.env.POLL_INTERVAL_SEC) || 60);
-  const maxPosFrac = Math.min(0.25, Math.max(0.01, Number(process.env.MAX_POSITION_FRAC ?? '0.06')));
-  const priceFeedUrl = process.env.PRICE_FEED_URL?.trim() || '';
-  const referencePrices = parseReferencePrices();
-  const refSingle = Number(process.env.REFERENCE_PRICE ?? '');
-  const referencePrice = Number.isFinite(refSingle) && refSingle > 0 ? refSingle : null;
-  // Whatever you set wins: the public source is read only when none of the three is there.
-  const usePublicPrices = !priceFeedUrl && !process.env.REFERENCE_PRICES?.trim() && referencePrice === null;
-  const runOnce = process.env.ONCE === '1';
-
+  const commit8 = requiredEnv('RACE_COMMIT8').toLowerCase();
+  if (!COMMIT8_RE.test(commit8)) throw new Error('RACE_COMMIT8 must be 8 hex characters');
   const state = {
-    baseUrl,
-    apiKey,
+    baseUrl: (process.env.PREDICTED_API_URL?.trim() || process.env.CT_API_URL?.trim() || 'https://api.predicted.gg').replace(/\/+$/, ''),
+    apiKey: requiredEnv('CT_API_KEY'),
     commit8,
-    symbols,
-    pollSec,
-    maxPosFrac,
-    usePublicPrices,
-    priceFeedUrl,
-    referencePrices,
-    referencePrice,
-    // Starts at the clock, so a restarted bot never reuses a client_order_id (predicted.gg refuses a reused one).
+    // Hard cap 6% per symbol whatever the environment asks for.
+    maxPosFrac: Math.min(0.06, Math.max(0.01, Number(process.env.MAX_POSITION_FRAC ?? '0.06'))),
+    pollSec: Math.max(30, Number(process.env.POLL_INTERVAL_SEC) || 60),
     seq: Math.floor(Date.now() / 1000),
-    history: new Map(),
+    peakEquity: 0,
+    lastHeartbeat: 0,
   };
-  console.log(`Starting predicted-perps-week-01 bot (asset_class=${ASSET_CLASS}, tif=${TIME_IN_FORCE}, symbols=${symbols.join(',')}, commit8=${commit8}, maxPosFrac=${maxPosFrac})`);
-
+  console.log(
+    `Starting Emberfall Perps (symbols=${SYMBOLS.join(',')}, commit8=${commit8}, maxPosFrac=${state.maxPosFrac}, grossCap=${GROSS_CAP_FRAC})`,
+  );
   while (true) {
     try {
       await step(state);
     } catch (err) {
       console.error(`[${new Date().toISOString()}] cycle error: ${err.message}`);
     }
-    if (runOnce) break;
-    await new Promise((r) => setTimeout(r, pollSec * 1000));
+    if (process.env.ONCE === '1') break;
+    await new Promise((r) => setTimeout(r, state.pollSec * 1000));
   }
 }
 
